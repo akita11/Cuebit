@@ -20,17 +20,15 @@ VEML6040 RGBWSensor;
 #define PD_L1  A1
 #define PD_L2  A0
 
-// for wide sensor
-#define BLACK_PD_R2 36
-#define WHITE_PD_R2 360
-#define BLACK_PD_R1 42
-#define WHITE_PD_R1 342
-#define BLACK_PD_L1 45
-#define WHITE_PD_L1 400
-#define BLACK_PD_L2 35
-#define WHITE_PD_L2 350
-#define BLACK_COLOR 11000
-#define WHITE_COLOR 20000
+// for wide sensor (default values, overwritten by calibration data in EEPROM)
+//                         L2,  L1,  R1,  R2
+uint16_t pdBlack[N_PD] = { 35,  45,  42,  36};
+uint16_t pdWhite[N_PD] = {350, 400, 342, 360};
+// W of color sensor for lineValue of the center (measured 2026/11/24: black ~8700, white 15200-17300)
+// WHITE_COLOR is set below the darkest white so that white surface gives 0.
+#define BLACK_COLOR 9000
+#define WHITE_COLOR 15000
+#define LINE_LOST_TH 0.1 // sum of lineValue below this = line lost
 
 #define MAX_PWM_L 255
 #define MAX_PWM_R 255
@@ -50,6 +48,18 @@ void init_peripheral()
     Serial.println("VEML6040 init error");
     while(1){ setLED(20, 0, 0); delay(100); setLED(0, 0, 0); delay(100); }
   }
+	// avoid hang-up of I2C bus (Wire has no timeout by default): 25ms, reset TWI at timeout
+	Wire.setWireTimeout(25000, true);
+}
+
+// returns 1 if I2C timeout occurred since last call
+uint8_t checkI2CTimeout()
+{
+	if (Wire.getWireTimeoutFlag()){
+		Wire.clearWireTimeoutFlag();
+		return(1);
+	}
+	return(0);
 }
 
 void enableSensorLED(uint8_t f)
@@ -85,7 +95,6 @@ void setLED(uint8_t r, uint8_t g, uint8_t b)
 	pixel.setPixelColor(0,  pixel.Color(r, g, b)); pixel.setPixelColor(1,  pixel.Color(r, g, b)); pixel.show();
 }
 
-uint8_t classify(float R, float G, float B, float W) {
 	/*
 	float weights[5][5] = {
 		{-0.215193,  0.158631,  0.447248,  0.000700, -24.586008},
@@ -95,26 +104,28 @@ uint8_t classify(float R, float G, float B, float W) {
 		{ 0.440230,  0.643990, -0.712809,  0.000718, -39.992280}
 	};
 	*/
-	// data in 251211
-	float weights[5][5] = {
-	  {-0.511273, 0.538672, 0.358886, 0.000558, -26.676748},
-  	{-0.172642, -0.442766, 0.599960, -0.001610, 35.171817},
-  	{0.912427, -0.697076, -0.323679, 0.000352, -1.350221},
-  	{-0.687868, 0.318697, -0.092341, 0.000292, 19.035786},
-  	{0.459356, 0.282473, -0.542826, 0.000408, -26.180634}
-	};
-	float input[4] = {R, G, B, W};
-	float scores[5];
+// data in 251211 (default values, overwritten by calibration data in EEPROM)
+float colorWeights[N_COLOR_CLASS][N_COLOR_COEF] = {
+	{-0.511273, 0.538672, 0.358886, 0.000558, -26.676748},
+	{-0.172642, -0.442766, 0.599960, -0.001610, 35.171817},
+	{0.912427, -0.697076, -0.323679, 0.000352, -1.350221},
+	{-0.687868, 0.318697, -0.092341, 0.000292, 19.035786},
+	{0.459356, 0.282473, -0.542826, 0.000408, -26.180634}
+};
 
-	for (int c = 0; c < 5; c++) {
-		scores[c] = weights[c][4]; // bias
+uint8_t classify(float R, float G, float B, float W) {
+	float input[4] = {R, G, B, W};
+	float scores[N_COLOR_CLASS];
+
+	for (int c = 0; c < N_COLOR_CLASS; c++) {
+		scores[c] = colorWeights[c][4]; // bias
 		for (int i = 0; i < 4; i++) {
-			scores[c] += input[i] * weights[c][i];
+			scores[c] += input[i] * colorWeights[c][i];
 		}
 	}
 
 	int maxIndex = 0;
-	for (int c = 1; c < 5; c++) {
+	for (int c = 1; c < N_COLOR_CLASS; c++) {
 		if (scores[c] > scores[maxIndex]) {
 			maxIndex = c;
 		}
@@ -136,11 +147,35 @@ float lineValue(uint16_t val, uint16_t vBlack, uint16_t vWhite){
 	return(v);
 }
 
-SensorData readSensor(SensorData sd)
+// raw photo reflector values (order: L2, L1, R1, R2)
+void readPDRaw(uint16_t v[N_PD])
 {
-	// return: L2:L1:C:R1:R2:{COLOR[2:0]} (1=line detected)
+	v[PD_IDX_L2] = analogRead(PD_L2);
+	v[PD_IDX_L1] = analogRead(PD_L1);
+	v[PD_IDX_R1] = analogRead(PD_R1);
+	v[PD_IDX_R2] = analogRead(PD_R2);
+}
+
+// color sensor features used for classification
+// f[0..2] = R/W*100, G/W*100, B/W*100, f[3] = W
+void readColorFeatures(float f[4])
+{
+	uint16_t sensorR = RGBWSensor.getRed();
+	uint16_t sensorG = RGBWSensor.getGreen();
+	uint16_t sensorB = RGBWSensor.getBlue();
+	uint16_t sensorW = RGBWSensor.getWhite();
+	float w = (sensorW == 0) ? 1.0 : (float)sensorW; // avoid division by zero
+	f[0] = (float)sensorR / w * 100.0;
+	f[1] = (float)sensorG / w * 100.0;
+	f[2] = (float)sensorB / w * 100.0;
+	f[3] = (float)sensorW;
+}
+
+SensorData readSensor()
+{
+	SensorData sd;
 	uint8_t sensorInfo = COLOR_NONE;
-	uint16_t sensorR, sensorG, sensorB, sensorW;
+	uint16_t sensorW;
 
 	enableSensorLED(1);
 //	delay(2);
@@ -148,22 +183,18 @@ SensorData readSensor(SensorData sd)
 	float s = 0.0;
 	float v;
 	sd.line = 0.0;
-	v = lineValue(analogRead(PD_L2), BLACK_PD_L2, WHITE_PD_L2); sd.line += v * (-2); s += v;
-	v = lineValue(analogRead(PD_L1), BLACK_PD_L1, WHITE_PD_L1); sd.line += v * (-1); s += v;
-	v = lineValue(analogRead(PD_R1), BLACK_PD_R1, WHITE_PD_R1); sd.line += v * (+1); s += v;
-	v = lineValue(analogRead(PD_R2), BLACK_PD_R2, WHITE_PD_R2); sd.line += v * (+2); s += v;
+	sd.pd = 0;
+	v = lineValue(analogRead(PD_L2), pdBlack[PD_IDX_L2], pdWhite[PD_IDX_L2]); sd.line += v * (-2); s += v; if (v >= PD_BLACK_TH) sd.pd |= PD_BIT_L2;
+	v = lineValue(analogRead(PD_L1), pdBlack[PD_IDX_L1], pdWhite[PD_IDX_L1]); sd.line += v * (-1); s += v; if (v >= PD_BLACK_TH) sd.pd |= PD_BIT_L1;
+	v = lineValue(analogRead(PD_R1), pdBlack[PD_IDX_R1], pdWhite[PD_IDX_R1]); sd.line += v * (+1); s += v; if (v >= PD_BLACK_TH) sd.pd |= PD_BIT_R1;
+	v = lineValue(analogRead(PD_R2), pdBlack[PD_IDX_R2], pdWhite[PD_IDX_R2]); sd.line += v * (+2); s += v; if (v >= PD_BLACK_TH) sd.pd |= PD_BIT_R2;
 
-	sensorR = RGBWSensor.getRed();
-	sensorG = RGBWSensor.getGreen();
-	sensorB = RGBWSensor.getBlue();
-	sensorW = RGBWSensor.getWhite();
+	// normalized color features
+	float cf[4];
+	readColorFeatures(cf);
+	float sensorRf = cf[0], sensorGf = cf[1], sensorBf = cf[2];
+	sensorW = (uint16_t)cf[3];
 //	enableSensorLED(0);
-
-	// normalize
-	float sensorRf, sensorGf, sensorBf;
-	sensorRf = (float)sensorR / (float)sensorW * 100.0;
-	sensorGf = (float)sensorG / (float)sensorW * 100.0;
-	sensorBf = (float)sensorB / (float)sensorW * 100.0;
 
 /*
 	if (sensorW > WHITE_COLOR) sensorInfo = COLOR_WHITE;
@@ -180,9 +211,16 @@ SensorData readSensor(SensorData sd)
 		else if (sensorInfo == COLOR_WHITE) setLED(10, 10, 10);
 	}
 	
-	if (sensorInfo != COLOR_WHITE) s += lineValue(sensorW, BLACK_COLOR, WHITE_COLOR);	
+	// center sensor: always added as a continuous value (weight 0, affects only the denominator).
+	// (old: added only when not classified WHITE -> line jumped e.g. -0.5 <-> -1.0 at the line edge)
+	// on a color mark the center is regarded as "on the line" (yellow mark has W close to white,
+	// and the photo reflectors (IR) may see the mark as white)
+	if (sensorInfo == COLOR_RED || sensorInfo == COLOR_GREEN || sensorInfo == COLOR_BLUE) s += 1.0;
+	else s += lineValue(sensorW, BLACK_COLOR, WHITE_COLOR);
 //	if (s == 0.0) sd.line = -10.0;
-	if (s <  0.3) sd.line = -10.0;
+	// lost threshold: PD noise on white is ~0.01 (calibration 2026/11/24), so a low threshold is safe.
+	// (old 0.3: line between two sensors (both ~0.1-0.2) was regarded as lost)
+	if (s < LINE_LOST_TH) sd.line = LINE_LOST_VALUE;
 	else sd.line = sd.line / s;
 	sd.width = s;
 	if (fDebug > 0){
@@ -196,11 +234,11 @@ SensorData readSensor(SensorData sd)
 		 	Serial.print(analogRead(PD_R1)); Serial.print(',');
 	 		Serial.print(analogRead(PD_L1)); Serial.print(',');
 	 		Serial.print(analogRead(PD_L2)); Serial.print(",|,");
-			Serial.print(lineValue(analogRead(PD_R2), BLACK_PD_R2, WHITE_PD_R2)); Serial.print(',');
-			Serial.print(lineValue(analogRead(PD_R1), BLACK_PD_R1, WHITE_PD_R1)); Serial.print(',');
-			Serial.print(lineValue(analogRead(PD_L1), BLACK_PD_L1, WHITE_PD_L1)); Serial.print(',');
-			Serial.print(lineValue(analogRead(PD_L2), BLACK_PD_L2, WHITE_PD_L2)); Serial.print(',');
-			if (sensorInfo != COLOR_WHITE) Serial.print(lineValue(sensorW, BLACK_COLOR, WHITE_COLOR));
+			Serial.print(lineValue(analogRead(PD_R2), pdBlack[PD_IDX_R2], pdWhite[PD_IDX_R2])); Serial.print(',');
+			Serial.print(lineValue(analogRead(PD_R1), pdBlack[PD_IDX_R1], pdWhite[PD_IDX_R1])); Serial.print(',');
+			Serial.print(lineValue(analogRead(PD_L1), pdBlack[PD_IDX_L1], pdWhite[PD_IDX_L1])); Serial.print(',');
+			Serial.print(lineValue(analogRead(PD_L2), pdBlack[PD_IDX_L2], pdWhite[PD_IDX_L2])); Serial.print(',');
+			Serial.print(lineValue(sensorW, BLACK_COLOR, WHITE_COLOR));
 			Serial.print(",|,"); Serial.print(sd.line);
 			Serial.print(','); Serial.print(sd.width);
 			Serial.print('/'); Serial.print(sd.color);

@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell($pio = \"$env:USERPROFILE\\\\.platformio\\\\penv\\\\Scripts\\\\pio.exe\"; & $pio run | Select-Object -Last 6; git diff HEAD --stat)"
+    ]
+  }
+}
