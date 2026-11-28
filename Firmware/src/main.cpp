@@ -18,7 +18,7 @@
 #define EEPROM_VMIN 6 // vMin*100 (int8, -100..0)
 
 // default values (used when EEPROM is not written)
-#define DEFAULT_KP      0.3
+#define DEFAULT_KP      0.5
 #define DEFAULT_KD      2.0
 #define DEFAULT_VN      0.3
 #define DEFAULT_LR      1.4
